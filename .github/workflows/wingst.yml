@@ -164,7 +164,7 @@ jobs:
             & $gstInspect $element | Out-Null
             if ($LASTEXITCODE) { throw "Missing GStreamer element: $element" }
           }
-      - name: Start an isolated loopback RTSP fixture
+      - name: Verify installed wheel, DLLs and local RTSP frame reads
         shell: pwsh
         run: |
           $testDir = Join-Path $env:RUNNER_TEMP mediamtx
@@ -175,7 +175,7 @@ jobs:
           Expand-Archive $archive $testDir
           # Configure only RTSP over TCP on the IPv4 loopback interface.
           @'
-          logLevel: info
+          logLevel: debug
           rtsp: yes
           rtspTransports: [tcp]
           rtspAddress: 127.0.0.1:8554
@@ -187,8 +187,9 @@ jobs:
             smoke:
               source: publisher
           '@ | Set-Content -Encoding ascii "$testDir\fixture.yml"
-          $server = Start-Process "$testDir\mediamtx.exe" -ArgumentList "$testDir\fixture.yml" -RedirectStandardOutput "$testDir\server.log" -PassThru
-          $server.Id | Set-Content "$testDir\server.pid"
+          $server = Start-Process "$testDir\mediamtx.exe" -ArgumentList "$testDir\fixture.yml" -NoNewWindow -RedirectStandardOutput "$testDir\server.log" -RedirectStandardError "$testDir\server.err" -PassThru
+          $publisher = $null
+          try {
           for ($i=0; $i -lt 15; $i++) {
             if (Select-String -Quiet -SimpleMatch 'listener opened' "$testDir\server.log") { break }
             if ($server.HasExited) { throw 'RTSP fixture server exited' }
@@ -205,18 +206,15 @@ jobs:
           $ffbins = @(Get-ChildItem (Join-Path $testDir 'ffmpeg') -Recurse -File -Filter 'ffmpeg*.exe')
           if ($ffbins.Count -ne 1) { throw 'Expected exactly one pinned fixture FFmpeg executable' }
           $ff = $ffbins[0].FullName
-          $publisher = Start-Process $ff -ArgumentList '-nostdin -hide_banner -loglevel warning -re -f lavfi -i testsrc2=size=160x120:rate=10 -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -g 10 -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/smoke' -RedirectStandardError "$testDir\publisher.log" -PassThru
-          $publisher.Id | Set-Content "$testDir\publisher.pid"
+          $publisher = Start-Process $ff -ArgumentList '-nostdin -hide_banner -loglevel warning -re -f lavfi -i testsrc2=size=160x120:rate=10 -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -g 10 -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/smoke' -NoNewWindow -RedirectStandardError "$testDir\publisher.log" -PassThru
+          $ready = $false
           for ($i=0; $i -lt 30; $i++) {
-            if (Select-String -Quiet -SimpleMatch "is publishing to path" "$testDir\server.log") { return }
+            if (Select-String -Quiet -SimpleMatch "is publishing to path" "$testDir\server.log") { $ready = $true; break }
             if ($server.HasExited -or $publisher.HasExited) { break }
             Start-Sleep -Seconds 1
           }
-          Get-Content "$testDir\server.log","$testDir\publisher.log"
-          throw 'RTSP fixture failed to publish'
-      - name: Verify installed wheel, both video backends, NumPy and DLLs
-        shell: pwsh
-        run: |
+          if (!$ready) { throw 'RTSP fixture failed to publish' }
+          # Keep the server and publisher in the same step as the client.
           $root = Join-Path $env:RUNNER_TEMP wheel-tests
           New-Item -ItemType Directory -Force $root | Out-Null
           $wheel = (Get-ChildItem dist/*-win_amd64.whl).FullName
@@ -228,6 +226,7 @@ jobs:
           import os
           import re
           import struct
+          import socket
           import sys
           from pathlib import Path
           import numpy as np
@@ -288,10 +287,17 @@ jobs:
               finally:
                   capture.release()
 
+          for key in list(os.environ):
+              if key.lower() in {"http_proxy", "https_proxy", "all_proxy"}:
+                  del os.environ[key]
+          os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+          os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
           rtsp = "rtsp://127.0.0.1:8554/smoke"
           read_frames("videotestsrc num-buffers=5 ! video/x-raw,format=BGR,width=160,height=120 ! appsink", cv2.CAP_GSTREAMER, "GStreamer appsink")
-          read_frames(f"rtspsrc location={rtsp} protocols=tcp latency=100 ! rtph264depay ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=BGR ! appsink max-buffers=2 drop=true sync=false", cv2.CAP_GSTREAMER, "GStreamer RTSP/H.264 via TCP")
+          with socket.create_connection(("127.0.0.1", 8554), timeout=5):
+              print("PASS RTSP TCP loopback is reachable", flush=True)
           read_frames(rtsp, cv2.CAP_FFMPEG, "FFmpeg RTSP/H.264 via TCP")
+          read_frames(f"rtspsrc location={rtsp} protocols=tcp latency=100 ! rtph264depay ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=BGR ! appsink max-buffers=2 drop=true sync=false", cv2.CAP_GSTREAMER, "GStreamer RTSP/H.264 via TCP")
           '@ | Set-Content -Encoding ascii "$root\smoke.py"
           Push-Location $root
           try {
@@ -303,6 +309,8 @@ jobs:
               if ($LASTEXITCODE) { throw 'Installation failed' }
               & $exe -m pip check
               if ($LASTEXITCODE) { throw 'Wheel dependency metadata failed' }
+              if ($server.HasExited -or $publisher.HasExited) { throw 'RTSP fixture exited before smoke test' }
+              $env:GST_DEBUG = 'rtspsrc:4,rtspconnection:4'
               $p = Start-Process $exe -ArgumentList '-u smoke.py' -NoNewWindow -RedirectStandardOutput "$root\$numpy.stdout" -RedirectStandardError "$root\$numpy.stderr" -PassThru
               if (!$p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw "Smoke test timed out for NumPy $numpy" }
               Get-Content "$root\$numpy.stdout","$root\$numpy.stderr"
@@ -313,15 +321,13 @@ jobs:
           }
           Copy-Item "$root\*.stdout","$root\*.stderr" dist
           Get-FileHash $wheel -Algorithm SHA256 | Format-List | Out-File -Encoding utf8 dist/SHA256.txt
-      - name: Stop the RTSP fixture
-        if: always()
-        shell: pwsh
-        run: |
-          $testDir = Join-Path $env:RUNNER_TEMP mediamtx
-          foreach ($name in @('publisher','server')) {
-            $file = "$testDir\$name.pid"
-            if (Test-Path $file) { Stop-Process -Id ([int](Get-Content $file)) -ErrorAction SilentlyContinue }
-            if (Test-Path "$testDir\$name.log") { Get-Content "$testDir\$name.log" }
+          } finally {
+            foreach ($child in @($publisher,$server)) {
+              if ($child -and !$child.HasExited) { Stop-Process -InputObject $child -ErrorAction SilentlyContinue }
+            }
+            foreach ($file in @('server.log','server.err','publisher.log')) {
+              if (Test-Path "$testDir/$file") { Get-Content "$testDir/$file" }
+            }
           }
       - uses: actions/upload-artifact@v4
         with:
