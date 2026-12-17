@@ -1,6 +1,11 @@
 name: Build and verify OpenCV Windows x64
 on:
   workflow_dispatch:
+    inputs:
+      verify_existing:
+        description: Test the wheel already compiled in run 50020911252
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -11,7 +16,7 @@ env:
   RTSP_FIXTURE_SHA256: '3e9895cfb38c50ab827aa0be3324e13b16b72d210d6c14e1e8dbb2e8fdb79cef'
 jobs:
   build:
-    if: toJSON(github.event.repository.private) == 'false'
+    if: ${{ !inputs.verify_existing && !github.event.repository.private }}
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -105,8 +110,12 @@ jobs:
           retention-days: 7
 
   verify:
+    if: ${{ always() && !cancelled() && !github.event.repository.private && (inputs.verify_existing || needs.build.result == 'success') }}
     runs-on: windows-2022
     needs: build
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 25
     steps:
       - uses: actions/setup-python@v6
@@ -114,7 +123,15 @@ jobs:
           python-version: '3.10'
           architecture: x64
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.verify_existing }}
         with:
+          name: wheel-candidate
+          path: dist
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.verify_existing }}
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50020911252
           name: wheel-candidate
           path: dist
       - name: Install only GStreamer runtime on the clean test runner
@@ -177,7 +194,17 @@ jobs:
             if ($server.HasExited) { throw 'RTSP fixture server exited' }
             Start-Sleep -Seconds 1
           }
-          $ff = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
+          # Pin the Windows x64 publisher independently of the runner image.
+          # It only produces the test signal and is not shipped with OpenCV.
+          $publisherWheel = Join-Path $testDir 'imageio_ffmpeg-0.6.0-py3-none-win_amd64.whl'
+          curl.exe --fail --location --retry 4 'https://files.pythonhosted.org/packages/2c/c6/fa760e12a2483469e2bf5058c5faff664acf66cadb4df2ad6205b016a73d/imageio_ffmpeg-0.6.0-py3-none-win_amd64.whl' --output $publisherWheel
+          if ($LASTEXITCODE) { throw 'Fixture FFmpeg download failed' }
+          if ((Get-FileHash $publisherWheel -Algorithm SHA256).Hash -ne '02fa47c83703c37df6bfe4896aab339013f62bf02c5ebf2dce6da56af04ffc0a') { throw 'Unexpected fixture FFmpeg SHA-256' }
+          python -m zipfile -e $publisherWheel (Join-Path $testDir 'ffmpeg')
+          if ($LASTEXITCODE) { throw 'Fixture FFmpeg extraction failed' }
+          $ffbins = @(Get-ChildItem (Join-Path $testDir 'ffmpeg') -Recurse -File -Filter 'ffmpeg*.exe')
+          if ($ffbins.Count -ne 1) { throw 'Expected exactly one pinned fixture FFmpeg executable' }
+          $ff = $ffbins[0].FullName
           $publisher = Start-Process $ff -ArgumentList '-nostdin -hide_banner -loglevel warning -re -f lavfi -i testsrc2=size=160x120:rate=10 -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -g 10 -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/smoke' -RedirectStandardError "$testDir\publisher.log" -PassThru
           $publisher.Id | Set-Content "$testDir\publisher.pid"
           for ($i=0; $i -lt 30; $i++) {
