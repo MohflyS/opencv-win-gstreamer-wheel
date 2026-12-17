@@ -38,10 +38,24 @@ jobs:
             if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne $expected) { throw "Unexpected SHA-256 for $name" }
             $sign = Get-AuthenticodeSignature $msi
             Write-Host "Installer $name signature: $($sign.Status)"
-            $p = Start-Process msiexec.exe -ArgumentList "/i $msi /qn /norestart INSTALLDIR=$env:GST_ROOT ADDLOCAL=ALL" -Wait -PassThru
+            $p = Start-Process msiexec.exe -ArgumentList "/i $msi /qn /norestart ADDLOCAL=ALL" -Wait -PassThru
             if ($p.ExitCode -notin @(0,3010)) { throw "MSI $name exit $($p.ExitCode)" }
           }
-          if (!(Test-Path "$env:GST_ROOT\include\gstreamer-1.0\gst\gst.h")) { throw 'SDK headers missing' }
+          $hintNames = @('GSTREAMER_1_0_ROOT_MSVC_X86_64','GSTREAMER_1_0_ROOT_X86_64','GSTREAMER_ROOT_X86_64','GSTREAMER_ROOT')
+          $hints = @(foreach ($key in $hintNames) { foreach ($scope in @('Machine','User','Process')) { [Environment]::GetEnvironmentVariable($key,$scope) } })
+          $bases = @($env:GST_ROOT,'C:\gstreamer',"$env:ProgramFiles\gstreamer","${env:ProgramFiles(x86)}\gstreamer","$env:LOCALAPPDATA\Programs\gstreamer","$env:LOCALAPPDATA\gstreamer") + $hints
+          $bases = @($bases | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique)
+          $resolved = @($bases | Where-Object { Test-Path (Join-Path $_ 'include\gstreamer-1.0\gst\gst.h') })
+          if (!$resolved.Count) {
+            $resolved = @(foreach ($baseDir in $bases) {
+              Get-ChildItem -LiteralPath $baseDir -Recurse -Depth 7 -File -Filter 'gst.h' -ErrorAction SilentlyContinue |
+                ForEach-Object { $rootCandidate = $_.Directory.Parent.Parent.Parent.FullName; if (Test-Path (Join-Path $rootCandidate 'include\gstreamer-1.0\gst\gst.h')) { $rootCandidate } }
+            })
+          }
+          if (!$resolved.Count) { throw "GStreamer SDK not found after successful MSI installation; checked: $($bases -join ', ')" }
+          $env:GST_ROOT = $resolved[0]
+          "GST_ROOT=$env:GST_ROOT" >> $env:GITHUB_ENV
+          Write-Host "GStreamer SDK root: $env:GST_ROOT"
           if (!(Test-Path "$env:GST_ROOT\bin\gstreamer-1.0-0.dll")) { throw 'Runtime DLL missing' }
           "$env:GST_ROOT\bin" >> $env:GITHUB_PATH
       - name: Build MSVC Release wheel
@@ -111,9 +125,23 @@ jobs:
           curl.exe --fail --location --retry 3 "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc/$name" --output $msi
           if ($LASTEXITCODE) { throw 'GStreamer download failed' }
           if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne $env:GST_RUNTIME_SHA256) { throw 'Unexpected GStreamer runtime SHA-256' }
-          $p = Start-Process msiexec.exe -ArgumentList "/i $msi /qn /norestart INSTALLDIR=$env:GST_ROOT ADDLOCAL=ALL" -Wait -PassThru
+          $p = Start-Process msiexec.exe -ArgumentList "/i $msi /qn /norestart ADDLOCAL=ALL" -Wait -PassThru
           if ($p.ExitCode -notin @(0,3010)) { throw "Runtime installer exit $($p.ExitCode)" }
-          if (!(Test-Path "$env:GST_ROOT\bin\gst-inspect-1.0.exe")) { throw 'Runtime missing' }
+          $hintNames = @('GSTREAMER_1_0_ROOT_MSVC_X86_64','GSTREAMER_1_0_ROOT_X86_64','GSTREAMER_ROOT_X86_64','GSTREAMER_ROOT')
+          $hints = @(foreach ($key in $hintNames) { foreach ($scope in @('Machine','User','Process')) { [Environment]::GetEnvironmentVariable($key,$scope) } })
+          $bases = @($env:GST_ROOT,'C:\gstreamer',"$env:ProgramFiles\gstreamer","${env:ProgramFiles(x86)}\gstreamer","$env:LOCALAPPDATA\Programs\gstreamer","$env:LOCALAPPDATA\gstreamer") + $hints
+          $bases = @($bases | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique)
+          $resolved = @($bases | Where-Object { Test-Path (Join-Path $_ 'bin\gst-inspect-1.0.exe') })
+          if (!$resolved.Count) {
+            $resolved = @(foreach ($baseDir in $bases) {
+              Get-ChildItem -LiteralPath $baseDir -Recurse -Depth 7 -File -Filter 'gst-inspect-1.0.exe' -ErrorAction SilentlyContinue |
+                ForEach-Object { $rootCandidate = $_.Directory.Parent.FullName; if (Test-Path (Join-Path $rootCandidate 'bin\gst-inspect-1.0.exe')) { $rootCandidate } }
+            })
+          }
+          if (!$resolved.Count) { throw "GStreamer runtime not found after successful MSI installation; checked: $($bases -join ', ')" }
+          $env:GST_ROOT = $resolved[0]
+          "GST_ROOT=$env:GST_ROOT" >> $env:GITHUB_ENV
+          Write-Host "GStreamer runtime root: $env:GST_ROOT"
           $gstInspect = "$env:GST_ROOT\bin\gst-inspect-1.0.exe"
           foreach ($element in @('rtspsrc','rtph264depay','h264parse','avdec_h264','appsink','videotestsrc')) {
             & $gstInspect $element | Out-Null
