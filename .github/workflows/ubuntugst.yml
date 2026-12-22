@@ -1,11 +1,17 @@
 name: Build and verify OpenCV Ubuntu 24.04 x86_64 Python 3.12
 on:
   workflow_dispatch:
+    inputs:
+      verify_existing:
+        description: Verify the already compiled Ubuntu candidate from run 51041143113
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !inputs.verify_existing && !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -41,15 +47,23 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   verify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ always() && !cancelled() && !github.event.repository.private && (inputs.verify_existing || needs.build.result == 'success') }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.verify_existing }}
         with:
           name: ubuntu2404-wheel-candidate
           path: dist
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.verify_existing }}
+        with:
+          name: ubuntu2404-wheel-candidate
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: 51041143113
       - name: Test on clean Ubuntu 24.04 container
         shell: bash
         run: |
@@ -99,7 +113,7 @@ jobs:
           set -euxo pipefail
           export DEBIAN_FRONTEND=noninteractive
           apt-get -o Acquire::Retries=3 update
-          apt-get -y --no-install-recommends -o Acquire::Retries=3 install python3.12 python3.12-venv ca-certificates curl tar gzip libgtk-3-0t64 libjpeg-turbo8 libpng16-16t64 gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libv4l-0 xvfb xauth ffmpeg libavdevice60
+          apt-get -y --no-install-recommends -o Acquire::Retries=3 install python3.12 python3.12-venv ca-certificates curl tar gzip libgtk-3-0t64 libjpeg-turbo8 libpng16-16t64 libwebp7 libwebpmux3 libwebpdemux2 libtiff6 gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libv4l-0 xvfb xauth ffmpeg libavdevice60
           for plugin in videotestsrc appsink rtspsrc rtph264depay h264parse avdec_h264; do gst-inspect-1.0 "$plugin" >/dev/null; done
           mkdir -p /tmp/fixture
           cd /tmp/fixture
@@ -140,12 +154,14 @@ jobs:
             py="/tmp/venv-$v/bin/python"
             "$py" -m pip install --only-binary=:all: "numpy==$v" /data/dist/*.whl
             "$py" -m pip check
+            ldd /tmp/venv-$v/lib/python3.12/site-packages/cv2/*.so | tee /data/dist/ldd-$v.log
+            ! grep -F "not found" /data/dist/ldd-$v.log
             timeout 150 xvfb-run -a "$py" -u /data/test/smoke.py 2>&1 | tee "/data/dist/test-$v.log"
           done
           cd /data/dist
           sha256sum *.whl > SHA256.txt
           cat /etc/os-release > tested-os.txt
-          dpkg-query -W python3.12 libgtk-3-0t64 libjpeg-turbo8 libpng16-16t64 gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav ffmpeg libavcodec60 libavformat60 libavutil58 libswscale7 libavdevice60 > tested-debs.txt
+          dpkg-query -W python3.12 libgtk-3-0t64 libjpeg-turbo8 libpng16-16t64 libwebp7 libwebpmux3 libwebpdemux2 libtiff6 gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav ffmpeg libavcodec60 libavformat60 libavutil58 libswscale7 libavdevice60 > tested-debs.txt
           SH
           docker run --rm -v "$PWD:/data" ubuntu:24.04 bash /data/test/verify.sh
       - uses: actions/upload-artifact@v4
