@@ -1,11 +1,17 @@
 name: Build and verify OpenCV Linux x86_64 Python 3.12
 on:
   workflow_dispatch:
+    inputs:
+      verify_existing:
+        description: Verify the already compiled Linux candidate from run 51003790390
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !inputs.verify_existing && !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -41,15 +47,23 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   verify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ always() && !cancelled() && !github.event.repository.private && (inputs.verify_existing || needs.build.result == 'success') }}
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.verify_existing }}
         with:
           name: linux-wheel-candidate
           path: dist
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.verify_existing }}
+        with:
+          name: linux-wheel-candidate
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: 51003790390
       - name: Test on clean Fedora 44 container
         shell: bash
         run: |
@@ -97,9 +111,9 @@ jobs:
           PY
           cat > test/verify.sh <<'SH'
           set -euxo pipefail
-          dnf -y install python3.12 python-pip-wheel ca-certificates curl-minimal tar gzip gtk3 gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free libv4l xorg-x11-server-Xvfb xorg-x11-xauth
-          dnf -y install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-44.noarch.rpm
-          dnf -y install --allowerasing ffmpeg gstreamer1-plugin-libav
+          dnf -y --disable-repo=fedora-cisco-openh264 --setopt=install_weak_deps=False --setopt=timeout=45 install python3.12 python-pip-wheel ca-certificates curl-minimal tar gzip gtk3 gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free libv4l xorg-x11-server-Xvfb xorg-x11-xauth
+          dnf -y --disable-repo=fedora-cisco-openh264 --setopt=timeout=45 install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-44.noarch.rpm
+          dnf -y --disable-repo=fedora-cisco-openh264 --setopt=install_weak_deps=False --setopt=timeout=45 install --allowerasing ffmpeg gstreamer1-plugin-libav
           for plugin in videotestsrc appsink rtspsrc rtph264depay h264parse avdec_h264; do gst-inspect-1.0 "$plugin" >/dev/null; done
           mkdir -p /tmp/fixture
           cd /tmp/fixture
