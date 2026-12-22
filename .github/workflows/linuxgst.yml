@@ -27,6 +27,8 @@ jobs:
             export ENABLE_HEADLESS=0 ENABLE_CONTRIB=0 CI_BUILD=0 OPENCV_PYTHON_SKIP_GIT_COMMANDS=1
             export CMAKE_BUILD_PARALLEL_LEVEL=4
             export CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release -DPYTHON3_LIMITED_API=OFF -DWITH_GSTREAMER=ON -DWITH_FFMPEG=ON -DWITH_CUDA=OFF -DWITH_GTK=ON -DWITH_QT=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DWITH_IPP=OFF -DBUILD_DOCS=OFF"
+            sed -i "s/scikit-build>=0.14.0/scikit-build==0.19.1/" source/pyproject.toml
+            grep -F "scikit-build==0.19.1" source/pyproject.toml
             /tmp/build-env/bin/python -m pip wheel --no-deps -v ./source -w dist
           ' 2>&1 | tee build.log
           ls -lh dist
