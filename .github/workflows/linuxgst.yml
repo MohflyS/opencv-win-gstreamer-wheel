@@ -1,0 +1,154 @@
+name: Build and verify OpenCV Linux x86_64 Python 3.12
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Compile on Fedora 44 x86_64 in a disposable container
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p dist
+          docker run --rm -v "$PWD:/data" -w /data fedora:44 bash -euxo pipefail -c '
+            dnf -y install ca-certificates git gcc gcc-c++ make cmake ninja-build pkgconf-pkg-config python3.12 python3.12-devel python-pip-wheel gtk3-devel gstreamer1-devel gstreamer1-plugins-base-devel libv4l-devel
+            dnf -y install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-44.noarch.rpm
+            dnf -y install --allowerasing ffmpeg-devel
+            git clone --depth 1 --branch 94 https://github.com/opencv/opencv-python.git source
+            git -C source submodule update --init --depth 1 opencv
+            git -C source rev-parse HEAD
+            git -C source/opencv rev-parse HEAD
+            pkg-config --modversion gstreamer-1.0 gstreamer-app-1.0 libavcodec libavformat gtk+-3.0
+            python3.12 -m venv /tmp/build-env
+            export ENABLE_HEADLESS=0 ENABLE_CONTRIB=0 CI_BUILD=0 OPENCV_PYTHON_SKIP_GIT_COMMANDS=1
+            export CMAKE_BUILD_PARALLEL_LEVEL=4
+            export CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release -DPYTHON3_LIMITED_API=OFF -DWITH_GSTREAMER=ON -DWITH_FFMPEG=ON -DWITH_CUDA=OFF -DWITH_GTK=ON -DWITH_QT=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DWITH_IPP=OFF -DBUILD_DOCS=OFF"
+            /tmp/build-env/bin/python -m pip wheel --no-deps -v ./source -w dist
+          ' 2>&1 | tee build.log
+          ls -lh dist
+          test "$(find dist -name '*-cp312-cp312-linux_x86_64.whl' | wc -l)" = 1
+          sha256sum dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-wheel-candidate
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+  verify:
+    if: ${{ !github.event.repository.private }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-wheel-candidate
+          path: dist
+      - name: Test on clean Fedora 44 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p test
+          cat > test/smoke.py <<'PY'
+          import sys, re, platform, subprocess, pathlib
+          import cv2, numpy as np
+          assert sys.version_info[:2] == (3,12)
+          assert platform.machine() == 'x86_64'
+          assert cv2.__version__ == '4.14.0'
+          print('PASS import', cv2.__version__, sys.version, np.__version__, flush=True)
+          info=cv2.getBuildInformation()
+          print(info, flush=True)
+          for pattern in (r'GStreamer:\s+YES', r'FFMPEG:\s+YES', r'GUI:\s+GTK', r'Configuration:\s+Release'):
+              assert re.search(pattern,info,re.I), pattern
+          assert not re.search(r'(?:NVIDIA CUDA|CUDA):\s+YES',info,re.I)
+          libs=list(pathlib.Path(cv2.__file__).parent.rglob('*.so'))
+          assert libs
+          for p in libs:
+              with p.open('rb') as f: header=f.read(20)
+              assert header[:5]==b'\x7fELF\x02' and int.from_bytes(header[18:20],'little')==62, p
+              linked=subprocess.check_output(['ldd',str(p)],text=True)
+              print(linked,flush=True)
+              assert 'not found' not in linked, p
+          def frames(src,backend,label):
+              cap=cv2.VideoCapture(src,backend)
+              try:
+                  assert cap.isOpened(),label
+                  assert cap.getBackendName()=={cv2.CAP_FFMPEG:'FFMPEG',cv2.CAP_GSTREAMER:'GSTREAMER'}[backend]
+                  for i in range(3):
+                      ok, frame=cap.read()
+                      assert ok and frame.shape==(120,160,3) and frame.dtype==np.uint8 and np.ptp(frame)>0,label
+                  print('PASS 3 decoded frames',label,flush=True)
+              finally: cap.release()
+          rtsp='rtsp://127.0.0.1:8554/smoke'
+          frames('videotestsrc num-buffers=5 ! video/x-raw,format=BGR,width=160,height=120 ! appsink',cv2.CAP_GSTREAMER,'GStreamer appsink')
+          frames(rtsp,cv2.CAP_FFMPEG,'FFmpeg RTSP/H264 TCP')
+          frames('rtspsrc location='+rtsp+' protocols=tcp latency=100 ! rtph264depay ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=BGR ! appsink max-buffers=2 drop=true sync=false',cv2.CAP_GSTREAMER,'GStreamer RTSP/H264 TCP')
+          cv2.namedWindow('smoke',cv2.WINDOW_NORMAL)
+          cv2.imshow('smoke',np.zeros((120,160,3),np.uint8))
+          cv2.waitKey(50)
+          cv2.destroyAllWindows()
+          print('PASS GTK window under Xvfb',flush=True)
+          PY
+          cat > test/verify.sh <<'SH'
+          set -euxo pipefail
+          dnf -y install python3.12 python-pip-wheel ca-certificates curl-minimal tar gzip gtk3 gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free libv4l xorg-x11-server-Xvfb xorg-x11-xauth
+          dnf -y install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-44.noarch.rpm
+          dnf -y install --allowerasing ffmpeg gstreamer1-plugin-libav
+          for plugin in videotestsrc appsink rtspsrc rtph264depay h264parse avdec_h264; do gst-inspect-1.0 "$plugin" >/dev/null; done
+          mkdir -p /tmp/fixture
+          cd /tmp/fixture
+          curl -fL --retry 4 https://github.com/bluenviron/mediamtx/releases/download/v1.15.6/mediamtx_v1.15.6_linux_amd64.tar.gz -o server.tar.gz
+          echo '3993d26c45b65cf337d5baf400e0e68e2f14689bcd31333ad34fa549f47ea55e  server.tar.gz' | sha256sum -c -
+          tar -xzf server.tar.gz mediamtx
+          cat > config.yml <<'CONFIG'
+          rtsp: yes
+          rtspAddress: 127.0.0.1:8554
+          rtspTransports: [tcp]
+          rtmp: no
+          hls: no
+          webrtc: no
+          srt: no
+          paths:
+            smoke:
+              source: publisher
+          CONFIG
+          ./mediamtx config.yml > /tmp/server.log 2>&1 &
+          server=$!
+          pub=''
+          cleanup() {
+            if [ -n "$pub" ]; then kill "$pub" 2>/dev/null || true; fi
+            kill "$server" 2>/dev/null || true
+            cat /tmp/server.log /tmp/publisher.log 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 20); do grep -q 'listener opened' /tmp/server.log && break; kill -0 "$server"; sleep 1; done
+          grep -q 'listener opened' /tmp/server.log
+          ffmpeg -nostdin -hide_banner -loglevel warning -re -f lavfi -i testsrc2=size=160x120:rate=10 -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -g 10 -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/smoke > /tmp/publisher.log 2>&1 &
+          pub=$!
+          for i in $(seq 1 30); do grep -q 'is publishing to path' /tmp/server.log && break; kill -0 "$server" "$pub"; sleep 1; done
+          grep -q 'is publishing to path' /tmp/server.log
+          export OPENCV_FFMPEG_CAPTURE_OPTIONS='rtsp_transport;tcp'
+          export NO_PROXY=127.0.0.1,localhost
+          for v in 2.0.2 2.2.6; do
+            python3.12 -m venv "/tmp/venv-$v"
+            py="/tmp/venv-$v/bin/python"
+            "$py" -m pip install --only-binary=:all: "numpy==$v" /data/dist/*.whl
+            "$py" -m pip check
+            timeout 150 xvfb-run -a "$py" -u /data/test/smoke.py 2>&1 | tee "/data/dist/test-$v.log"
+          done
+          cd /data/dist
+          sha256sum *.whl > SHA256.txt
+          cat /etc/os-release > tested-os.txt
+          rpm -q python3.12 gtk3 gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav ffmpeg ffmpeg-libs > tested-rpms.txt
+          SH
+          docker run --rm -v "$PWD:/data" fedora:44 bash /data/test/verify.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-opencv-fedora44-x64-cp312
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
